@@ -60,10 +60,13 @@
   };
 
   /* ops: [{store, put: obj} | {store, del: key} | {store, clear: true}] — all applied atomically */
-  D.write = async (ops) => {
+  D.recoveryChecks = true;
+  D.write = async (ops, verifyLedger = false) => {
     if (!ops.length || D.memory) return;
+    const expected = MT.store.meta.recovery?.epoch;
     const db = await open();
-    const stores = Array.from(new Set(ops.map((o) => o.store)));
+    const extra = verifyLedger ? ['tx', 'categories', 'recurring'] : [];
+    const stores = Array.from(new Set(['meta', ...extra, ...ops.map((o) => o.store)]));
     return new Promise((resolve, reject) => {
       let t;
       try {
@@ -71,12 +74,32 @@
       } catch (e) {
         t = db.transaction(stores, 'readwrite');
       }
-      ops.forEach((o) => {
-        const s = t.objectStore(o.store);
-        if (o.clear) s.clear();
-        else if ('del' in o) s.delete(o.del);
-        else s.put(o.put);
-      });
+      // A page opened before a replacement must reload before writing again.
+      const meta = t.objectStore('meta');
+      const check = meta.get('recovery');
+      // Compare only at replacement and resume. Queue all reads in this same
+      // transaction, then write from the final request's success callback.
+      const reads = extra.map((store) => t.objectStore(store).getAll());
+      const last = verifyLedger ? meta.get('settings') : check;
+      last.onsuccess = () => {
+        if (check.result?.value?.epoch !== expected ||
+            (verifyLedger && !MT.store.matchesLedger(reads.map((r) => r.result), last.result?.value))) {
+          t.abort();
+          reject(new Error('Data changed in another window. Reopen Tally before saving.'));
+          return;
+        }
+        try {
+          ops.forEach((o) => {
+            const s = t.objectStore(o.store);
+            if (o.clear) s.clear();
+            else if ('del' in o) s.delete(o.del);
+            else s.put(o.put);
+          });
+        } catch (e) {
+          t.abort();
+          reject(e);
+        }
+      };
       t.oncomplete = () => resolve();
       t.onerror = () => reject(t.error || new Error('Could not save.'));
       t.onabort = () => reject(t.error || new Error('Save was cancelled.'));

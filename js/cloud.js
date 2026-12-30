@@ -30,10 +30,74 @@
   let listCache = null;
   C.status = { uploading: false };
 
+  // The recovery record lives outside the cloud settings. Late dirty/status
+  // writes must never release the hold. All Drive writes share the same lock.
+  const lockName = 'tally-drive-recovery';
+  let restoring = false;
+  let stale = false;
+  C.held = () => !!S.meta.recovery?.held;
+  const blocked = () => restoring || stale || C.held();
+  const exclusive = async (fn, immediate = false) => {
+    if (!navigator.locks?.request) throw new Error('Use an updated browser with Web Locks for safe Drive backup and restore.');
+    return navigator.locks.request(lockName, { ifAvailable: immediate }, async (lock) => {
+      if (!lock) throw new Error('Backup or restore in progress. Wait for it to finish and try again.');
+      const saved = (await MT.db.all('meta')).find((m) => m.key === 'recovery')?.value;
+      if (saved?.epoch !== S.meta.recovery?.epoch || saved?.held !== S.meta.recovery?.held) {
+        stale = true;
+        UI.refreshCloud();
+        throw new Error('Data changed in another window. Reopen Tally.');
+      }
+      return fn();
+    });
+  };
+  // An older open page may still hold an enabled configuration in memory
+  // and will not take our lock. Ask the controlling worker before replacing.
+  const checkWindows = async () => {
+    if (location.protocol !== 'https:') return;
+    const controller = navigator.serviceWorker?.controller;
+    const retry = 'Cannot check for older windows. Close all Tally windows and reopen the updated app.';
+    if (!controller) throw new Error(retry);
+    const channel = new MessageChannel();
+    let timeout;
+    try {
+      await new Promise((resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error(retry)), 4000);
+        channel.port1.onmessage = ({ data }) => {
+          if (data === 'only-window' && navigator.serviceWorker.controller === controller) resolve();
+          else reject(new Error('Close other Tally windows before replacing data.'));
+        };
+        controller.postMessage('tally-check-recovery-windows', [channel.port2]);
+      });
+    } finally {
+      clearTimeout(timeout);
+      channel.port1.close();
+    }
+  };
+  C.protectRestore = async (sourceId, apply) => {
+    if (restoring || stale || MT.db.memory) throw new Error('Cannot safely restore now. Reopen Tally.');
+    restoring = true;
+    clearTimeout(timer);
+    again = false;
+    try {
+      return await exclusive(async () => {
+        await checkWindows();
+        await apply({ held: true, configured: C.enabled(), epoch: U.uid('restore'), sourceId: sourceId || null });
+        listCache = null;
+      }, true);
+    } finally {
+      restoring = false;
+      if (!blocked() && C.enabled() && cfg().dirty) schedule();
+      UI.refreshCloud();
+    }
+  };
+
   const cfg = () => S.meta.cloud || null;
-  C.enabled = () => !!(cfg() && cfg().enabled && cfg().clientId && cfg().salt);
+  // While held, retain the review controls and key without active uploads.
+  C.enabled = () => !!(cfg()?.clientId && cfg().salt &&
+    (C.held() ? S.meta.recovery.configured : (S.meta.recovery?.active ? cfg().resumed : cfg().enabled)));
   C.supported = () => !!(window.crypto && crypto.subtle && window.fetch && !MT.PREVIEW);
   const saveCfg = async (patch) => {
+    if (restoring || C.held()) throw new Error('Review the restored data before changing Drive backup.');
     const next = Object.assign({}, cfg() || {}, patch);
     await S.setMeta('cloud', next);
     return next;
@@ -56,6 +120,28 @@
   };
   const canGzip = () => typeof CompressionStream === 'function' && typeof DecompressionStream === 'function';
   const pipe = (bytes, stream) => new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer();
+
+  // A legacy app sees backup off after recovery. If it saves an edit, its
+  // next launch in this version must not report the old upload as current.
+  // Ignore export time and IndexedDB row order. Never store another ledger.
+  const ledgerStamp = async (data) => {
+    const ordered = (rows) => rows.slice().sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const bytes = te.encode(JSON.stringify([ordered(data.tx), ordered(data.categories),
+      ordered(data.recurring), data.settings]));
+    return b64(await crypto.subtle.digest('SHA-256', bytes));
+  };
+  C.checkResumedLedger = async () => {
+    if (!S.meta.recovery?.active || C.held() || !cfg()?.resumed || cfg().dirty) return;
+    try {
+      if (cfg().stamp === await ledgerStamp(S.exportData())) return;
+      const recovery = { held: true, configured: true, epoch: U.uid('review') };
+      await MT.db.write([{ store: 'meta', put: { key: 'recovery', value: recovery } }], true);
+      S.meta.recovery = recovery;
+    } catch (e) {
+      // Keep local records accessible but refuse uploads from an unchecked page.
+      stale = true;
+    }
+  };
 
   /* ---------- encryption ---------- */
   C.deriveKey = async (pass, salt, iter) => {
@@ -207,7 +293,7 @@
   };
   /* Called first thing on Save: if sign-in has lapsed, ask now while we still have your tap */
   C.prime = () => {
-    if (!C.enabled() || tokenValid() || !navigator.onLine) return;
+    if (blocked() || !C.enabled() || tokenValid() || !navigator.onLine) return;
     if (C.popupFailedAt && Date.now() - C.popupFailedAt < 86400000) return; /* pop-up didn't work today: use the banner instead */
     if (!(window.google && google.accounts && google.accounts.oauth2)) return;
     C.signIn().catch(() => {});
@@ -242,7 +328,17 @@
     const q = new URLSearchParams({ spaces: 'appDataFolder', fields: 'files(id,name,modifiedTime,size)', pageSize: '200', orderBy: 'name desc', q: "name contains '" + PREFIX + "'" });
     const res = await http(API + '?' + q.toString());
     const files = ((await res.json()).files || []).filter((f) => /^tally-\d{4}-\d{2}-\d{2}\.enc$/.test(f.name));
-    files.sort((a, b) => (a.name < b.name ? 1 : -1));
+    // A recovery creates a distinct file, even if today already exists.
+    const activeId = S.meta.recovery?.active?.id;
+    files.sort((a, b) => b.name.localeCompare(a.name) ||
+      (b.modifiedTime || '').localeCompare(a.modifiedTime || '') ||
+      Number(b.id === activeId) - Number(a.id === activeId) || a.id.localeCompare(b.id));
+    // Keep ties distinguishable, including duplicate uploads in the same second.
+    for (let i = files.length - 1; i >= 0; i--) {
+      const f = files[i];
+      if (files[i + 1]?.name === f.name) f.copyNumber = files[i + 1].copyNumber + 1;
+      else if (files[i - 1]?.name === f.name) f.copyNumber = 1;
+    }
     files.forEach((f) => (f.size = Number(f.size) || 0));
     listCache = { at: Date.now(), files: files };
     return files;
@@ -300,6 +396,9 @@
   /* reasons a backup is waiting, shown on Home and in Backup */
   C.state = () => {
     const c = cfg();
+    if (stale) return { kind: 'stale' };
+    if (C.enabled() && !navigator.locks?.request) return { kind: 'error', error: 'locks' };
+    if (C.held() && C.enabled()) return { kind: 'recovery' };
     if (!C.enabled()) return { kind: 'off' };
     if (C.status.uploading) return { kind: 'uploading' };
     if (c.paused) return { kind: 'paused', size: c.paused };
@@ -313,17 +412,20 @@
   };
   C.errorText = (e) =>
     ({
+      locks: 'Automatic backups need an updated browser with Web Locks. Save a manual backup.',
       'api-off': 'The Google Drive API is switched off in your Google Cloud project. Turn it on, then tap Back up now.',
       scope: 'Google didn’t give Tally access to its Drive folder. Tap Back up now and allow access.',
       'no-key': 'This phone has forgotten your passphrase. Set up Drive backup again with the same passphrase.'
     })[e] || 'Couldn’t reach Google Drive (' + e + '). Your data is safe on this phone; Tally will try again.';
 
   const schedule = (ms) => {
+    if (blocked()) return;
     clearTimeout(timer);
     timer = setTimeout(() => C.flush().catch(() => {}), ms == null ? DEBOUNCE : ms);
   };
   /* something changed: mark it and upload shortly */
   C.changed = async () => {
+    if (blocked()) return;
     if (!C.enabled()) return;
     try {
       await saveCfg({ dirty: Date.now() });
@@ -332,11 +434,17 @@
   };
   /* upload now if we can. force=true: you confirmed a much smaller backup should replace the one in Drive */
   C.flush = async (force) => {
+    if (blocked()) return 'recovery';
     if (!C.enabled()) return 'off';
+    if (!navigator.locks?.request) return 'locks';
     if (busy) {
       again = true;
       return 'busy';
     }
+    return exclusive(() => blocked() ? 'recovery' : flushLocked(force));
+  };
+  const flushLocked = async (force) => {
+    if (!C.enabled()) return 'off';
     if (!cfg().dirty && !force) return 'clean';
     if (!navigator.onLine) {
       await saveCfg({ error: 'offline' });
@@ -359,7 +467,11 @@
     UI.refreshCloud();
     const startedDirty = cfg().dirty;
     try {
-      const body = await C.encrypt(S.exportData(), k, cfg().salt, cfg().iter);
+      const data = S.exportData();
+      const [stamp, body] = await Promise.all([
+        cfg().resumed ? ledgerStamp(data) : null,
+        C.encrypt(data, k, cfg().salt, cfg().iter)
+      ]);
       const files = await listFresh();
       const name = PREFIX + U.today() + '.enc';
       const newest = files[0];
@@ -368,9 +480,13 @@
         await saveCfg({ paused: newest.size, error: null });
         return 'paused';
       }
-      await put(name, body, files.find((f) => f.name === name));
+      const active = S.meta.recovery?.active;
+      // Never fall back to an older same-day file if the new one disappears.
+      const existing = files.find((f) => f.name === name && (!active || active.name !== name || f.id === active.id));
+      if (active?.name === name && !existing) throw new Error('Recovery backup unavailable. Check Drive before continuing.');
+      await put(name, body, existing);
       const stillDirty = cfg().dirty !== startedDirty; /* changed again while uploading */
-      await saveCfg({ lastUpload: Date.now(), lastSize: body.length, dirty: stillDirty ? cfg().dirty : 0, error: null, paused: 0, allowShrink: false });
+      await saveCfg({ stamp, lastUpload: Date.now(), lastSize: body.length, dirty: stillDirty ? cfg().dirty : 0, error: null, paused: 0, allowShrink: false });
       try {
         await prune(listCache ? listCache.files : files);
       } catch (e) {}
@@ -393,6 +509,7 @@
   };
   /* a tap on "Back up now": sign in if needed (from the tap), then upload */
   C.backupNow = async (force) => {
+    if (blocked()) return 'recovery';
     if (!C.enabled()) return;
     if (!tokenValid()) {
       try {
@@ -410,11 +527,70 @@
 
   /* ---------- turning it on and off ---------- */
   C.validClientId = (s) => /^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/.test(String(s || '').trim());
-  /* set up with a passphrase: a new random salt, so the key is unique to you */
-  C.enable = async (clientId, pass, existingSalt, existingIter) => {
+  // Only the explicit review action or the final setup confirmation can
+  // start this path. Leave the hold intact on any failure, including a crash
+  // between the remote create and the local acknowledgement.
+  C.reviewVersion = (files) => JSON.stringify([files[0]?.id, files[0]?.modifiedTime, S.rev, S.settings()]);
+  C.resume = async (epoch, setup, reviewed) => exclusive(async () => {
+    const recovery = S.meta.recovery;
+    if (!recovery?.held || recovery.epoch !== epoch || restoring || (!setup && !C.enabled()))
+      throw new Error('Review the current recovery before continuing.');
+    if (!navigator.onLine || !tokenValid()) throw new Error('Connect and sign in again.');
+    const files = await C.list();
+    if (reviewed && reviewed !== C.reviewVersion(files))
+      throw new Error('The entries or Drive backup changed. Review them again before resuming.');
+    if (recovery.sourceId && !files.some((f) => f.id === recovery.sourceId))
+      throw new Error('The restored file was not found. Check the Google account. Backup remains off or paused.');
+    const k = setup ? setup.key : await getKey();
+    if (!k) throw new Error('Backup key missing. Backup remains paused.');
+    const conf = setup ? setup.config : cfg();
+    if (!setup && !files.length && cfg().lastUpload) throw new Error('No previous backup found. Check the account. Backup remains paused.');
+    if (!setup && files.length) {
+      try {
+        await C.decrypt(await C.download(files[0].id), null, k);
+      } catch (e) {
+        throw new Error('Could not verify the newest backup with this phone’s key. Backup remains paused.');
+      }
+    }
+    const fingerprint = () => JSON.stringify([S.rev, S.settings()]);
+    const before = fingerprint();
+    // Reject a stale window before creating a remote copy. Recheck under
+    // the acknowledgement transaction as there may be edits during upload.
+    const groups = await Promise.all(['tx', 'categories', 'recurring', 'meta'].map((name) => MT.db.all(name)));
+    if (!S.matchesLedger(groups, groups[3].find((m) => m.key === 'settings')?.value))
+      throw new Error('Data changed during review. Reopen Tally before resuming.');
+    const data = S.exportData();
+    const stamp = await ledgerStamp(data);
+    const body = await C.encrypt(data, k, conf.salt, conf.iter);
+    const name = PREFIX + U.today() + '.enc';
+    const created = await put(name, body, null);
+    if (!created.id || created.name !== name || await C.download(created.id) !== body)
+      throw new Error('Could not verify the new copy. Backup remains paused.');
+    if (before !== fingerprint()) throw new Error('Entries changed while saving the new copy. Review them again. Backup remains paused.');
+    const next = { held: false, epoch: U.uid('resume'), active: { name, id: created.id } };
+    // 1.11.0 chooses by filename alone. Never arm its uploader again here.
+    const cloud = Object.assign({}, conf, { enabled: false, resumed: true, stamp, lastUpload: Date.now(), lastSize: body.length,
+      dirty: 0, error: null, paused: 0, allowShrink: false });
+    const ops = [{ store: 'meta', put: { key: 'cloud', value: cloud } },
+      { store: 'meta', put: { key: 'recovery', value: next } }];
+    if (setup) ops.push({ store: 'meta', put: { key: 'cloudKey', value: k } });
+    await MT.db.write(ops, true);
+    S.meta.recovery = next;
+    S.meta.cloud = cloud;
+    if (setup) key = S.meta.cloudKey = k;
+    listCache = null;
+    if (before !== fingerprint()) await C.changed();
+    UI.refreshCloud();
+    return 'ok';
+  }, true);
+
+  C.enable = async (clientId, pass, existingSalt, existingIter, reviewedEpoch) => {
     const salt = existingSalt ? unb64(existingSalt) : crypto.getRandomValues(new Uint8Array(16));
     const iter = existingIter || ITER;
     const k = await C.deriveKey(pass, salt, iter);
+    if (C.held() || reviewedEpoch) return C.resume(reviewedEpoch, {
+      key: k, config: { clientId: String(clientId).trim(), salt: b64(salt), iter, since: Date.now() }
+    });
     key = k;
     await S.setMeta('cloudKey', k);
     await saveCfg({ enabled: true, clientId: String(clientId).trim(), salt: b64(salt), iter: iter, dirty: Date.now(), error: null, paused: 0, allowShrink: false, since: Date.now() });
@@ -422,21 +598,32 @@
   };
   C.disable = async () => {
     clearTimeout(timer);
-    key = null;
+    const cloud = Object.assign({}, cfg(), { enabled: false, resumed: false, dirty: 0, error: null, paused: 0 });
+    const recovery = (C.held() || S.meta.recovery?.active) &&
+      { held: true, configured: false, sourceId: S.meta.recovery.sourceId || null, epoch: U.uid('off') };
+    const ops = [{ store: 'meta', put: { key: 'cloudKey', value: null } },
+      { store: 'meta', put: { key: 'cloud', value: cloud } }];
+    if (recovery) ops.push({ store: 'meta', put: { key: 'recovery', value: recovery } });
+    await MT.db.write(ops);
+    if (recovery) S.meta.recovery = recovery;
+    S.meta.cloud = cloud;
+    key = S.meta.cloudKey = null;
     dropToken();
-    await S.setMeta('cloudKey', null);
-    await saveCfg({ enabled: false, dirty: 0, error: null, paused: 0 });
   };
   /* delete every Tally backup from Drive (only when you ask) */
-  C.deleteAll = async () => {
+  C.deleteAll = async () => exclusive(async () => {
+    if (blocked()) throw new Error('Drive changes are paused during recovery.');
     const files = await C.list();
     for (const f of files) await http(API + '/' + encodeURIComponent(f.id), { method: 'DELETE' });
     listCache = { at: Date.now(), files: [] };
     return files.length;
-  };
+  });
 
   /* ---------- start-up ---------- */
   C.init = () => {
+    if (!MT.db.recoveryChecks || !S.matchesLedger || !MT.sheets.recoveryReview || !UI.recoveryReview) {
+      S.replaceAll = async () => { throw new Error('Update incomplete. Reopen Tally before restoring.'); };
+    }
     loadToken();
     const got = C.takeRedirect();
     if (C.enabled() || got) C.loadGis().catch(() => {});

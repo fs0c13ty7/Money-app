@@ -735,7 +735,7 @@
       `<div class="choice" role="radiogroup" aria-label="How to import">` +
       opt('replace', 'Replace what’s in the app', mine ? `Recommended. Your Money Lover history already includes your starting balance. Your ${mine} current entr${mine === 1 ? 'y is' : 'ies are'} saved as a snapshot first.` : 'Recommended. Your Money Lover history already includes your starting balance.') +
       opt('add', 'Add to what’s here', `Keeps your current entries. Your balance would become ${U.fmt(addBal)}.`) +
-      `</div><button type="button" class="btn btn-primary btn-lg press" data-act="imp-go">Import ${s.count.toLocaleString('en-GB')} transactions</button></div>`;
+      `</div>${mode === 'replace' ? '<p class="note-box">Replacing entries pauses automatic Drive backup until you review the result.</p>' : ''}<button type="button" class="btn btn-primary btn-lg press" data-act="imp-go">Import ${s.count.toLocaleString('en-GB')} transactions</button></div>`;
     let entry = null;
     M.imp = {
       mode: (v) => {
@@ -868,33 +868,28 @@
   };
 
   /* ================= RESTORE PREVIEW ================= */
-  M.restorePreview = (v, source, after) => {
+  M.recoveryReview = true;
+  M.restorePreview = (v, source, sourceId) => {
     const s = v.summary;
     UI.openSheet({
       label: 'Restore preview',
       render: () =>
-        `<div class="form"><h2 class="sheet-title">Restore this backup?</h2><p class="sheet-text">${esc(source)}</p><div class="kv"><span>Transactions</span><b>${s.tx}</b><span>Covering</span><b>${s.from ? U.fmtShortDate(s.from) + ' ' + s.from.slice(0, 4) + ' – ' + U.fmtShortDate(s.to) + ' ' + s.to.slice(0, 4) : '—'}</b><span>Balance</span><b>${U.fmt(s.balance)}</b><span>Categories</span><b>${s.cats}</b><span>Recurring</span><b>${s.rec}</b></div>${s.skipped ? `<p class="note-box warn">${s.skipped} damaged entr${s.skipped === 1 ? 'y' : 'ies'} will be skipped.</p>` : ''}<p class="note-box">This replaces what’s in the app now (${S.tx.length} transactions, balance ${U.fmt(S.balance())}). A snapshot of your current data is saved first, so you can switch back from Backup.</p><div class="btn-row"><button type="button" class="btn" data-act="sheet-close">Cancel</button><button type="button" class="btn btn-danger" data-act="restore-go">Replace data</button></div></div>`
+        `<div class="form"><h2 class="sheet-title">Restore this backup?</h2><p class="sheet-text">${esc(source)}</p><div class="kv"><span>Transactions</span><b>${s.tx}</b><span>Covering</span><b>${s.from ? U.fmtShortDate(s.from) + ' ' + s.from.slice(0, 4) + ' – ' + U.fmtShortDate(s.to) + ' ' + s.to.slice(0, 4) : '—'}</b><span>Balance</span><b>${U.fmt(s.balance)}</b><span>Categories</span><b>${s.cats}</b><span>Recurring</span><b>${s.rec}</b></div>${s.skipped ? `<p class="note-box warn">${s.skipped} damaged entr${s.skipped === 1 ? 'y' : 'ies'} will be skipped.</p>` : ''}<p class="note-box">${MT.cloud.enabled() && S.meta.cloud.dirty ? 'Some changes may still be waiting for Drive. Save a manual backup before replacing data. ' : ''}This replaces what’s in the app now (${S.tx.length} transactions, balance ${U.fmt(S.balance())}). A snapshot of your current data is saved first, so you can switch back from Backup. Drive will stay paused or off until you review the result and choose to back up again. Due recurring entries may be added.</p><div class="btn-row"><button type="button" class="btn" data-act="sheet-close">Cancel</button><button type="button" class="btn btn-danger" data-act="restore-go">Replace data</button></div></div>`
     });
     UI._restore = v;
-    UI._restoreAfter = after || null;
+    UI._restoreSource = sourceId || null;
   };
   A['restore-go'] = async (el) => {
     const v = UI._restore;
     if (!v) return;
     el.disabled = true;
     try {
-      await S.replaceAll(v.data);
+      await S.replaceAll(v.data, UI._restoreSource);
       UI._restore = null;
-      if (UI._restoreAfter) {
-        const fn = UI._restoreAfter;
-        UI._restoreAfter = null;
-        try {
-          await fn();
-        } catch (e) {}
-      }
+      UI._restoreSource = null;
       UI.applyTheme(S.settings().theme);
       await UI.closeSheet();
-      UI.toast('Restored ' + v.summary.tx + ' transactions');
+      UI.toast('Restored ' + v.summary.tx + ' transactions. Drive backup is ' + (MT.cloud.enabled() ? 'paused.' : 'off.'));
     } catch (e) {
       el.disabled = false;
       UI.error(e);

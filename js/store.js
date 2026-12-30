@@ -83,6 +83,7 @@
     S.meta.settings = Object.assign({}, DEFAULT_SETTINGS, S.meta.settings || {});
     await D.write(ops);
     S.sortTx();
+    await MT.cloud?.checkResumedLedger?.();
     S.ready = true;
   };
 
@@ -610,20 +611,55 @@
   };
   S.listSnapshots = async () => (await D.all('snapshots')).sort((a, b) => b.createdAt - a.createdAt);
 
-  S.replaceAll = async (data) => {
-    if (S.tx.length) await S.snapshot('restore');
-    const ops = [{ store: 'tx', clear: true }, { store: 'categories', clear: true }, { store: 'recurring', clear: true }];
-    data.tx.forEach((t) => ops.push({ store: 'tx', put: t }));
-    data.categories.forEach((c) => ops.push({ store: 'categories', put: c }));
-    data.recurring.forEach((r) => ops.push({ store: 'recurring', put: r }));
-    await D.write(ops);
-    S.tx = data.tx.slice();
-    S.cats = data.categories.slice();
-    S.rec = data.recurring.slice();
-    S.sortTx();
-    if (data.settings) await S.setMeta('settings', Object.assign({}, DEFAULT_SETTINGS, data.settings));
-    await S.runRecurring();
-    S.emit();
+  // The snapshot and the first resumed upload must reflect this window's
+  // ledger. Another open window might have saved an entry during review.
+  S.matchesLedger = (groups, settings) => {
+    const same = (stored, local) => {
+      if (stored.length !== local.length) return false;
+      const byId = new Map(stored.map((r) => [r.id, JSON.stringify(r)]));
+      return local.every((r) => byId.get(r.id) === JSON.stringify(r));
+    };
+    return same(groups[0], S.tx) && same(groups[1], S.cats) && same(groups[2], S.rec) &&
+      JSON.stringify(Object.assign({}, DEFAULT_SETTINGS, settings)) === JSON.stringify(S.settings());
+  };
+
+  S.replaceAll = async (data, sourceId) => {
+    if (!MT.cloud?.protectRestore) throw new Error('Reopen the updated app before restoring.');
+    return MT.cloud.protectRestore(sourceId, async (recovery) => {
+      // Snapshot, hold and replacement commit together, even for an empty ledger.
+      const now = Date.now();
+      const snap = { id: 'p_' + now + '_' + recovery.epoch, kind: 'restore', createdAt: now,
+        count: S.tx.length, balance: S.balance(), data: S.exportData() };
+      const ops = [
+        { store: 'snapshots', put: snap },
+        { store: 'meta', put: { key: 'recovery', value: recovery } },
+        { store: 'tx', clear: true }, { store: 'categories', clear: true }, { store: 'recurring', clear: true }
+      ];
+      // Cached 1.11.0 only understands cloud.enabled. Disable that switch
+      // in the replacement transaction so an older restart cannot upload.
+      const cloud = S.meta.cloud && Object.assign({}, S.meta.cloud,
+        { enabled: false, resumed: false, dirty: 0, paused: 0, error: null, allowShrink: false });
+      if (cloud) ops.push({ store: 'meta', put: { key: 'cloud', value: cloud } });
+      data.tx.forEach((t) => ops.push({ store: 'tx', put: t }));
+      data.categories.forEach((c) => ops.push({ store: 'categories', put: c }));
+      data.recurring.forEach((r) => ops.push({ store: 'recurring', put: r }));
+      const settings = data.settings && Object.assign({}, DEFAULT_SETTINGS, data.settings);
+      if (settings) ops.push({ store: 'meta', put: { key: 'settings', value: settings } });
+      await D.write(ops, true);
+      S.meta.recovery = recovery;
+      if (cloud) S.meta.cloud = cloud;
+      S.tx = data.tx.slice();
+      S.cats = data.categories.slice();
+      S.rec = data.recurring.slice();
+      S.sortTx();
+      if (settings) S.meta.settings = settings;
+      try {
+        await S.runRecurring();
+      } catch (e) {
+        MT.ui.toast('Data replaced. Check recurring entries before resuming backup.', { kind: 'error', duration: 8000 });
+      }
+      S.emit();
+    });
   };
 
   S.toCSV = () => {

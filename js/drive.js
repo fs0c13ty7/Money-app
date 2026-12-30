@@ -12,6 +12,10 @@
   const ic = U.icon;
   const PENDING = 'mt-cloud-setup';
 
+  UI.recoveryReview = true;
+  if (!C.protectRestore) {
+    S.replaceAll = async () => { throw new Error('Update incomplete. Reopen Tally before restoring.'); };
+  }
   /* ---------- status ---------- */
   let lastKey = '';
   UI.refreshCloud = () => {
@@ -29,6 +33,8 @@
     return (
       {
         off: 'Off',
+        recovery: 'Paused after recovery',
+        stale: 'Reopen Tally to refresh your data',
         uploading: 'Backing up now…',
         ok: 'Backed up ' + ago(st.at),
         pending: 'Backing up in a moment',
@@ -47,6 +53,9 @@
   /* Home banner: only when something needs you */
   UI.cloudBanner = () => {
     const st = C.state();
+    if (st.kind === 'stale') return '<div class="banner warn">Reopen Tally before making changes.</div>';
+    if (st.kind === 'recovery')
+      return `<div class="banner warn"><p><b>Drive backup paused.</b> Check your entries before resuming.</p><button class="btn btn-sm btn-primary press" data-act="drive-review">Review</button></div>`;
     if (st.kind === 'signin')
       return `<div class="banner warn">${ic('cloud', 18, 2)}<p><b>Not backed up to Drive yet.</b> Google needs you to sign in again, one tap.</p><button class="btn btn-sm btn-primary press" data-act="drive-now">Back up now</button></div>`;
     if (st.kind === 'offline') return `<div class="banner">${ic('cloud', 18, 2)}<p><b>You’re offline.</b> Your latest changes are safe on this phone and will back up to Drive when you’re connected.</p></div>`;
@@ -57,9 +66,16 @@
   };
   /* Backup screen card */
   UI.cloudCard = () => {
+    if (!C.protectRestore) return '<section class="card">Update incomplete. Reopen Tally to review Drive backup.</section>';
     if (!C.supported()) return `<section class="card"><div class="card-head"><h2 class="card-title">${ic('cloud', 20, 2)} Google Drive backup</h2></div><p class="muted sm">Available in the installed app.</p></section>`;
+    if (C.state().kind === 'stale') return '<section class="card">Reopen Tally before making changes.</section>';
+    if (C.held() && C.enabled())
+      return `<section class="card drive-card"><h2 class="card-title">Drive backup paused after recovery</h2>
+        <p>Changes stay on this phone. Check the entries, dates and any recurring payments before resuming.</p>
+        <button class="btn btn-primary press wide" data-act="drive-resume">Review and resume</button>
+        <button class="btn btn-text press" data-act="drive-off-keep-local">Turn off and keep Drive copies</button></section>`;
     if (!C.enabled())
-      return `<section class="card drive-card"><div class="drive-head"><span class="tile c-blue">${ic('cloud', 22, 2)}</span><div><h2 class="card-title">Back up to Google Drive</h2><p class="muted sm">Automatic after every change, encrypted with a passphrase only you know.</p></div></div><button class="btn btn-primary press wide" data-act="drive-setup">Set up Drive backup</button></section>`;
+      return `<section class="card drive-card"><div class="drive-head"><span class="tile c-blue">${ic('cloud', 22, 2)}</span><div><h2 class="card-title">Back up to Google Drive</h2><p class="muted sm">${C.held() ? 'Drive is off after recovery. Review your entries before setting up a new backup.' : 'Automatic after every change, encrypted with a passphrase only you know.'}</p></div></div><button class="btn btn-primary press wide" data-act="drive-setup">Set up Drive backup</button></section>`;
     const st = C.state();
     const c = S.meta.cloud;
     const good = st.kind === 'ok' || st.kind === 'uploading' || st.kind === 'pending';
@@ -67,7 +83,7 @@
     if (st.kind === 'error') h += `<p class="note-box warn">${esc(C.errorText(st.error))}</p>`;
     if (st.kind === 'paused') h += `<p class="note-box warn">This phone has much less data than your newest Drive backup, so Tally paused rather than replace it. If you meant to delete lots of entries, back up anyway. If not, restore from Drive.</p>`;
     h += `<div class="btn-row"><button class="btn btn-soft press" data-act="${st.kind === 'paused' ? 'drive-anyway' : 'drive-now'}">${st.kind === 'paused' ? 'Back up anyway' : 'Back up now'}</button><button class="btn btn-soft press" data-act="drive-restore">Restore</button></div>`;
-    h += `<p class="muted sm pad-t">Encrypted on this phone before upload. Google stores it but can’t read it. Kept: one copy per day for 30 days, then one a month for a year.</p>`;
+    h += `<p class="muted sm pad-t">Encrypted on this phone before upload. Google stores it but can’t read it. Daily copies for 30 days, then monthly for a year. Recovery can create an extra copy.</p>`;
     h += `<button class="btn btn-text press" data-act="drive-off">Turn off Drive backup</button></section>`;
     return h;
   };
@@ -111,7 +127,9 @@
   const fileLabel = (f) => {
     const d = f.name.slice(6, 16);
     const t = f.modifiedTime ? new Date(f.modifiedTime) : null;
-    return U.fmtDay(d) + (t ? ' · ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0') : '');
+    const active = S.meta.recovery?.active;
+    const label = active?.name === f.name ? (active.id === f.id ? ' · resumed copy' : ' · other copy') : '';
+    return U.fmtDay(d) + (f.copyNumber ? ' · copy ' + f.copyNumber : '') + (t ? ' · ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0') : '') + label;
   };
   const remember = (mode, clientId) => {
     try {
@@ -121,6 +139,7 @@
 
   /* ---------- set up ---------- */
   M.driveSetup = (resume) => {
+    const epoch = C.held?.() ? S.meta.recovery.epoch : null;
     const st = { step: resume ? 'connect' : 'id', clientId: (resume && resume.clientId) || (S.meta.cloud && S.meta.cloud.clientId) || '', err: '', busy: false, files: [], replace: false };
     let entry = null;
     const render = () => {
@@ -137,7 +156,7 @@
         h += `<button type="button" class="btn btn-text press" data-act="ds-back">Change Client ID</button>`;
       } else if (st.step === 'found') {
         const f = st.files[0];
-        h += `<p class="sheet-text">This Google account already has Tally backups. The newest is from <b>${esc(fileLabel(f))}</b>.</p><p class="note-box">If this is a new or reset phone, restore first so nothing is lost. Choosing this phone’s data instead replaces what’s in Drive from now on (older daily copies stay for 30 days).</p>`;
+        h += `<p class="sheet-text">This Google account already has Tally backups. The newest is from <b>${esc(fileLabel(f))}</b>.</p><p class="note-box">If this is a new or reset phone, restore first so nothing is lost. ${epoch ? 'Using this phone creates a separate copy. Existing copies keep their original passphrases and normal retention.' : 'Choosing this phone’s data instead replaces what’s in Drive from now on (older daily copies stay for 30 days).'}</p>`;
         h += `<button type="button" class="btn btn-primary btn-lg press" data-act="ds-restore">Restore from Drive</button><button type="button" class="btn btn-soft press" data-act="ds-replace">Use this phone’s data instead</button>`;
       } else {
         h += `<p class="sheet-text">Choose a passphrase. Backups are locked with it before they leave this phone.</p>${passFields(true)}<p class="note-box warn"><b>Don’t lose it.</b> Without it, nobody can open your Drive backups, not even you. Your data on this phone is never affected. Keep it with your Client ID, for example in a password manager.</p>`;
@@ -220,8 +239,12 @@
         st.busy = true;
         re();
         try {
-          await C.enable(st.clientId, p1);
-          const r = st.replace ? await C.backupNow(true) : await C.flush();
+          if (epoch && !await UI.confirm({ title: 'Start backup from this phone?', body: 'Check the signed-in Google account. This saves the entries now on this phone as a new Drive copy and enables automatic backups. Older copies need their original passphrase.', ok: 'Start backup' })) {
+            st.busy = false;
+            return re();
+          }
+          const result = await C.enable(st.clientId, p1, null, null, epoch);
+          const r = epoch ? result : st.replace ? await C.backupNow(true) : await C.flush();
           await UI.closeSheet();
           if (r === 'ok' || r === 'clean') UI.toast('Drive backup is on. Backed up just now');
           else UI.toast('Drive backup is on. ' + UI.cloudLine());
@@ -260,10 +283,10 @@
           h += `<p class="note-box warn">No Tally backups in this Google account. If you have more than one Google account, check you signed in with the right one.</p><button type="button" class="btn press" data-act="sheet-close">Close</button>`;
           return h + `</div>`;
         }
-        h += `<p class="sheet-text">Choose a backup. The newest is first.</p><div class="drive-files" role="radiogroup" aria-label="Backups">`;
+        h += `<p class="sheet-text">Choose a backup. Check the preview before replacing your entries.</p><div class="drive-files" role="radiogroup" aria-label="Backups">`;
         h += st.files
           .slice(0, 40)
-          .map((f, i) => `<button type="button" class="drive-file press${i === st.sel ? ' on' : ''}" role="radio" aria-checked="${i === st.sel}" data-act="dr-pick" data-i="${i}"><span class="radio" aria-hidden="true"></span><span class="tx-main"><span class="tx-title">${esc(fileLabel(f))}${i === 0 ? ' · newest' : ''}</span><span class="tx-sub">${Math.max(1, Math.round(f.size / 1024))} KB</span></span></button>`)
+          .map((f, i) => `<button type="button" class="drive-file press${i === st.sel ? ' on' : ''}" role="radio" aria-checked="${i === st.sel}" data-act="dr-pick" data-i="${i}"><span class="radio" aria-hidden="true"></span><span class="tx-main"><span class="tx-title">${esc(fileLabel(f))}${i === 0 && f.modifiedTime !== st.files[1]?.modifiedTime ? ' · newest' : ''}</span><span class="tx-sub">${Math.max(1, Math.round(f.size / 1024))} KB</span></span></button>`)
           .join('');
         h += `</div>${passFields(false)}`;
         if (st.err) h += `<p class="note-box warn">${esc(st.err)}</p>`;
@@ -340,10 +363,7 @@
           const v = S.validateImport(out.data);
           if (!v.ok) throw new Error(v.error);
           await UI.closeSheet();
-          /* after you confirm the restore, keep backing up with the same passphrase */
-          M.restorePreview(v, 'Google Drive backup from ' + fileLabel(f), async () => {
-            if (!C.enabled()) await C.enable(st.clientId, pass, out.salt, out.iter);
-          });
+          M.restorePreview(v, 'Google Drive backup from ' + fileLabel(f), f.id);
         } catch (e) {
           st.busy = false;
           const m = (e && e.message) || '';
@@ -362,6 +382,34 @@
   A['dr-go'] = () => M.dr && M.dr.go();
 
   /* ---------- actions on the Backup screen and banners ---------- */
+  A['drive-resume'] = async (el) => {
+    if (!C.held() || el.disabled) return;
+    const epoch = S.meta.recovery.epoch;
+    el.disabled = true;
+    try {
+      await C.signIn();
+      const files = await C.list();
+      const reviewed = C.reviewVersion(files);
+      const newest = files.length ? 'Latest Drive copy: ' + esc(fileLabel(files[0])) + '. ' : 'No Drive copies found. ';
+      const ok = await UI.confirm({
+        title: 'Resume from this phone?',
+        body: newest + 'Use the ' + S.tx.length + (S.tx.length === 1 ? ' entry' : ' entries') + ' now on this phone? Tally will create a separate encrypted copy and resume automatic backups. Existing copies follow normal retention.',
+        ok: 'Save copy and resume'
+      });
+      if (!ok) return;
+      await C.resume(epoch, null, reviewed);
+      UI.toast('New copy verified. Drive backup resumed.');
+    } catch (e) {
+      UI.error(e);
+    } finally {
+      el.disabled = false;
+    }
+  };
+  A['drive-off-keep-local'] = async () => {
+    if (!C.held() || !await UI.confirm({ title: 'Keep Drive backup off?', body: 'Existing copies stay in Drive. You will need to set up backup again.', ok: 'Turn off' })) return;
+    await C.disable();
+    UI.refresh();
+  };
   A['drive-setup'] = () => M.driveSetup();
   A['drive-restore'] = () => M.driveRestore();
   /* from the welcome or "entries missing" screens: close that first */
