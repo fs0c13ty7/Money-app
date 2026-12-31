@@ -1335,7 +1335,7 @@
     return U.iso(d) + '-' + String(d.getHours()).padStart(2, '0') + String(d.getMinutes()).padStart(2, '0');
   }
   function backupBlob() {
-    return new Blob([JSON.stringify(S.exportData(), null, 1)], { type: 'application/json' });
+    return new Blob([JSON.stringify(S.checkedBackup(), null, 1)], { type: 'application/json' });
   }
   function download(blob, name) {
     const url = URL.createObjectURL(blob);

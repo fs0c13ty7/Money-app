@@ -95,7 +95,8 @@
     } finally {
       restoring = false;
       if (!blocked() && C.enabled() && C.pending()) schedule();
-      UI.refreshCloud();
+      // A rendering problem after commit must not invite a second replacement.
+      try { UI.refreshCloud(); } catch (e) { console.error(e); }
     }
   };
 
@@ -175,7 +176,8 @@
     } catch (e) {
       throw new Error('not-tally');
     }
-    if (!env || env.app !== 'tally-cloud' || !env.ct || !env.iv || !env.salt) throw new Error('not-tally');
+    if (!env || env.app !== 'tally-cloud' || env.v !== 1 || env.kdf !== 'PBKDF2-SHA256' ||
+        !['none', 'gzip'].includes(env.z) || !env.ct || !env.iv || !env.salt) throw new Error('not-tally');
     const k = knownKey || (await C.deriveKey(pass, unb64(env.salt), env.iter));
     let plain;
     try {
@@ -421,7 +423,7 @@
     }
     return { kind: 'ok', at: c.lastUpload };
   };
-  C.errorText = (e) =>
+  C.errorText = (e) => typeof e === 'string' && e.startsWith('Backup stopped.') ? e :
     ({
       locks: 'Automatic backups need an updated browser with Web Locks. Save a manual backup.',
       'api-off': 'The Google Drive API is switched off in your Google Cloud project. Turn it on, then tap Back up now.',
@@ -508,7 +510,7 @@
     } catch (e) {
       const m = e.message || 'error';
       if (m === 'drive 404') listCache = null;
-      await saveCfg({ error: m });
+      await saveCfg(m.startsWith('Backup stopped.') ? { error: m, allowShrink: false, paused: 0 } : { error: m });
       return m;
     } finally {
       busy = false;
@@ -649,7 +651,7 @@
       // An older database module cannot commit the pending revision.
       MT.db.write = async () => { throw new Error('Update incomplete. Reopen Tally before saving.'); };
     }
-    if (!MT.db.recoveryChecks || !S.matchesLedger || !MT.sheets.recoveryReview || !UI.recoveryReview) {
+    if (!S.restoreChecks || !MT.sheets.restoreChecks || !MT.db.recoveryChecks || !S.matchesLedger || !MT.sheets.recoveryReview || !UI.recoveryReview) {
       S.replaceAll = async () => { throw new Error('Update incomplete. Reopen Tally before restoring.'); };
     }
     loadToken();

@@ -361,7 +361,11 @@
           const text = await C.download(f.id);
           const out = await C.decrypt(text, pass);
           const v = S.validateImport(out.data);
-          if (!v.ok) throw new Error(v.error);
+          if (!v.ok) {
+            st.busy = false;
+            st.err = v.error;
+            return re();
+          }
           await UI.closeSheet();
           M.restorePreview(v, 'Google Drive backup from ' + fileLabel(f), f.id);
         } catch (e) {

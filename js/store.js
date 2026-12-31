@@ -179,7 +179,7 @@
     const amount = Math.round(Number(t.amount));
     if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error('Enter an amount above £0.00.');
     if (amount > 100000000000) throw new Error('That amount looks too large.');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(t.date || '')) throw new Error('Pick a valid date.');
+    if (!validDate(t.date)) throw new Error('Pick a valid date.');
     if (t.type !== 'expense' && t.type !== 'income') throw new Error('Choose expense or income.');
     if (!S.cats.find((c) => c.id === t.categoryId)) throw new Error('Pick a category.');
     const prev = t.id ? S.tx.find((x) => x.id === t.id) : null;
@@ -432,11 +432,13 @@
     const amount = Math.round(Number(r.amount));
     if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error('Enter an amount above £0.00.');
     if (!String(r.name || '').trim()) throw new Error('Give it a name, like “Netflix”.');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(r.nextDate || '')) throw new Error('Pick the next due date.');
+    if (amount > 100000000000) throw new Error('That amount looks too large.');
+    if (r.endDate && !validDate(r.endDate)) throw new Error('Pick a valid end date.');
+    if (!validDate(r.nextDate)) throw new Error('Pick the next due date.');
     if (!S.cats.find((c) => c.id === r.categoryId)) throw new Error('Pick a category.');
     const interval = Math.round(Number(r.interval || 1));
     if (!(interval >= 1 && interval <= 99)) throw new Error('Repeat every 1 to 99.');
-    const endDate = r.endDate && /^\d{4}-\d{2}-\d{2}$/.test(r.endDate) ? r.endDate : null;
+    const endDate = r.endDate || null;
     if (endDate && endDate < r.nextDate) throw new Error('The end date is before the next payment.');
     const prev = r.id ? S.rec.find((x) => x.id === r.id) : null;
     const out = {
@@ -476,32 +478,36 @@
     S.emit();
   };
   /* Log every due occurrence up to today. Ids are deterministic, so this can never double-log. */
-  S.runRecurring = async () => {
-    const today = U.today();
-    const ops = [];
+  const planDue = (rows, categories, rules, today, restoring = false) => {
+    const ids = new Set(rows.map((t) => t.id));
     const added = [];
     const updated = [];
-    S.rec.forEach((r) => {
-      if (r.paused) return;
+    for (const r of rules) {
+      if (r.paused) continue;
       let n = r.nextDate;
       let guard = 0;
       while (n <= today && (!r.endDate || n <= r.endDate) && guard < 2000) {
         const id = 'r_' + r.id + '_' + n;
-        if (!S.tx.find((t) => t.id === id)) {
-          const cat = S.cats.find((c) => c.id === r.categoryId) ? r.categoryId : S.fallbackFor(r.type);
+        if (!ids.has(id)) {
+          const cat = categories.find((c) => c.id === r.categoryId) ? r.categoryId : S.fallbackFor(r.type);
           const t = { id: id, type: r.type, amount: r.amount, categoryId: cat, name: r.name, note: r.note || '', date: n, recurringId: r.id, example: !!r.example, createdAt: Date.now(), updatedAt: Date.now() };
-          ops.push({ store: 'tx', put: t });
+          ids.add(id);
           added.push(t);
         }
-        n = S.nextOcc(r, n);
+        const next = S.nextOcc(r, n);
+        if (restoring && (!validDate(next) || next <= n)) return { error: 'Invalid recurring payment schedule.' };
+        n = next;
         guard++;
       }
-      if (n !== r.nextDate) {
-        const nr = Object.assign({}, r, { nextDate: n });
-        ops.push({ store: 'recurring', put: nr });
-        updated.push(nr);
-      }
-    });
+      if (restoring && n <= today && (!r.endDate || n <= r.endDate))
+        return { error: 'A recurring payment has more than 2,000 overdue dates. Review this backup before restoring.' };
+      if (n !== r.nextDate) updated.push({ ...r, nextDate: n });
+    }
+    return { added, updated };
+  };
+  S.runRecurring = async () => {
+    const { added, updated } = planDue(S.tx, S.cats, S.rec, U.today());
+    const ops = added.map((put) => ({ store: 'tx', put })).concat(updated.map((put) => ({ store: 'recurring', put })));
     if (!ops.length) return 0;
     await D.write(ops);
     added.forEach((t) => S.tx.push(t));
@@ -565,51 +571,118 @@
     const settings = Object.assign({}, DEFAULT_SETTINGS, value('settings'));
     return {
       revision: value('ledgerRev') ?? 0,
-      data: { ...S.exportData(), tx: sortTx(tx), categories, recurring, settings }
+      data: S.checkedBackup({ ...S.exportData(), tx: sortTx(tx), categories, recurring, settings })
     };
   };
 
+  // Only accept complete, supported backups. Never silently drop a row.
+  const record = (v) => !!v && typeof v === 'object' && !Array.isArray(v) &&
+    !Object.prototype.hasOwnProperty.call(v, '__proto__');
+  const validId = (id) => typeof id === 'string' && !!id.trim() &&
+    !/["'<>\x00-\x1f]/.test(id) && !(id in Object.prototype);
+  const validDate = (s) => typeof s === 'string' && /^[1-9]\d{3}-\d{2}-\d{2}$/.test(s) && U.iso(U.parse(s)) === s;
+  S.validDate = validDate;
+  const moneyType = (type) => type === 'income' || type === 'expense';
+  const within = (n, max) => Number.isSafeInteger(n) && n >= 1 && n <= max;
+  const flags = (row, keys) => keys.every((k) => row[k] === undefined || typeof row[k] === 'boolean');
+  const validSettings = (s) => {
+    if (!record(s) || !flags(s, ['hideOnOpen', 'payDayChosen'])) return false;
+    const values = { ...DEFAULT_SETTINGS, ...s };
+    if (!['system', 'dark', 'light'].includes(values.theme) || ![0, 1].includes(values.weekStart) ||
+        !['calendar', 'payday'].includes(values.monthMode) || !within(values.payDay, 31)) return false;
+    return ['homeCards', 'insCards'].every((k) => s[k] === undefined ||
+      (Array.isArray(s[k]) && s[k].every((c) => record(c) && validId(c.id) && flags(c, ['on']))));
+  };
+  const invalid = (error) => ({ ok: false, error });
   S.validateImport = (obj) => {
-    if (!obj || obj.app !== 'money-tracker' || !Array.isArray(obj.tx) || !Array.isArray(obj.categories)) {
-      return { ok: false, error: 'This isn’t a Tally backup file.' };
-    }
-    const cats = obj.categories.filter((c) => c && typeof c.id === 'string' && typeof c.name === 'string');
-    if (!cats.find((c) => c.id === 'adjust')) cats.push(Object.assign({}, ADJUST));
-    DEFAULT_CATS.filter((c) => c.builtIn).forEach((c) => {
-      if (!cats.find((x) => x.id === c.id)) cats.push(Object.assign({}, c));
-    });
-    const ids = new Set(cats.map((c) => c.id));
-    let skipped = 0;
-    const tx = [];
-    obj.tx.forEach((t) => {
-      const ok = t && typeof t.id === 'string' && Number.isSafeInteger(t.amount) && t.amount > 0 && /^\d{4}-\d{2}-\d{2}$/.test(t.date) && (t.type === 'income' || t.type === 'expense');
-      if (!ok) {
-        skipped++;
-        return;
+    if (!record(obj) || obj.app !== 'money-tracker') return invalid('This isn’t a Tally backup file.');
+    if (obj.format !== 1) return invalid('Missing or unsupported Tally backup format. Check the file or app version.');
+    if (![obj.tx, obj.categories, obj.recurring].every(Array.isArray))
+      return invalid('This backup is missing a list of transactions, categories or recurring payments.');
+    if (obj.settings != null && !validSettings(obj.settings)) return invalid('This backup has invalid settings.');
+    for (const [label, rows] of [['transaction', obj.tx], ['category', obj.categories], ['recurring payment', obj.recurring]]) {
+      const seen = new Set();
+      for (const [i, row] of rows.entries()) {
+        if (!record(row) || !validId(row.id)) return invalid('Invalid ' + label + ' ID at row ' + (i + 1) + '.');
+        if (seen.has(row.id)) return invalid('Duplicate ' + label + ' ID at row ' + (i + 1) + '. Nothing has been replaced.');
+        seen.add(row.id);
       }
-      tx.push(Object.assign({}, t, { categoryId: ids.has(t.categoryId) ? t.categoryId : S.fallbackFor(t.type) }));
-    });
-    const rec = (obj.recurring || []).filter((r) => r && typeof r.id === 'string' && Number.isSafeInteger(r.amount) && /^\d{4}-\d{2}-\d{2}$/.test(r.nextDate));
-    const dates = tx.map((t) => t.date).sort();
+    }
+
+    const cats = obj.categories.map((c) => ({ ...c }));
+    const required = [ADJUST, ...DEFAULT_CATS.filter((c) => c.builtIn)];
+    for (const [i, c] of cats.entries()) {
+      const base = required.find((b) => b.id === c.id);
+      if (typeof c.name !== 'string' || !c.name.trim() || !flags(c, ['builtIn', 'system']) ||
+          (base ? c.type !== base.type : !moneyType(c.type)) || (c.system && c.id !== 'adjust') ||
+          (c.color != null && !U.COLORS.includes(c.color)) || (c.icon != null && typeof c.icon !== 'string'))
+        return invalid('Invalid category at row ' + (i + 1) + '.');
+      if (base) c.builtIn = true;
+      if (c.id === 'adjust') c.system = true;
+    }
+    const ids = new Set(cats.map((c) => c.id));
+    for (const c of required) if (!ids.has(c.id)) cats.push({ ...c });
+    const available = new Set(cats.map((c) => c.id));
+    let remapped = 0;
+    const normalise = (row) => {
+      if (available.has(row.categoryId)) return { ...row };
+      remapped++;
+      return { ...row, categoryId: S.fallbackFor(row.type) };
+    };
+    const validEntry = (r) => moneyType(r.type) && within(r.amount, 100000000000) &&
+      (r.categoryId == null || validId(r.categoryId)) &&
+      (r.recurringId == null || validId(r.recurringId)) &&
+      ['name', 'note'].every((k) => r[k] == null || typeof r[k] === 'string') &&
+      ['createdAt', 'updatedAt'].every((k) => r[k] == null || Number.isSafeInteger(r[k])) &&
+      flags(r, ['example', 'excluded']);
+    for (const [i, t] of obj.tx.entries()) {
+      if (!validEntry(t) || !validDate(t.date)) return invalid('Invalid transaction at row ' + (i + 1) + '. Check its amount, date and details.');
+    }
+    for (const [i, r] of obj.recurring.entries()) {
+      // An ended rule may legitimately have advanced past its end date.
+      if (!validEntry(r) || !r.name?.trim() || !flags(r, ['paused']) ||
+          !['daily', 'weekly', 'monthly', 'yearly'].includes(r.freq) ||
+          !validDate(r.nextDate) || (r.endDate != null && !validDate(r.endDate)) ||
+          (r.interval !== undefined && !within(r.interval, 99)) ||
+          (r.anchor != null && !within(r.anchor, 31)))
+        return invalid('Invalid recurring payment at row ' + (i + 1) + '. Check its amount, dates and schedule.');
+    }
+
+    const tx = obj.tx.map(normalise);
+    const rec = obj.recurring.map(normalise);
+    const today = U.today();
+    const due = planDue(tx, cats, rec, today, true);
+    if (due.error) return invalid(due.error);
+    const next = new Map(due.updated.map((r) => [r.id, r]));
+    const all = tx.concat(due.added);
+    let balance = 0, future = 0, total = 0, from = null, to = null;
+    for (const t of all) {
+      total += t.amount;
+      if (!Number.isSafeInteger(total)) return invalid('The amounts in this file are too large to total safely.');
+      if (t.date <= today) balance += S.signed(t);
+      else future++;
+      if (!from || t.date < from) from = t.date;
+      if (!to || t.date > to) to = t.date;
+    }
     return {
       ok: true,
-      data: { tx: tx, categories: cats, recurring: rec, settings: obj.settings || null },
-      summary: {
-        tx: tx.length,
-        skipped: skipped,
-        cats: cats.filter((c) => !c.system).length,
-        rec: rec.length,
-        from: dates[0] || null,
-        to: dates[dates.length - 1] || null,
-        balance: tx.reduce((a, t) => a + (t.type === 'income' ? t.amount : -t.amount), 0),
-        exportedAt: obj.exportedAt || null
-      }
+      data: { app: obj.app, format: obj.format, tx: all, categories: cats,
+        recurring: rec.map((r) => next.get(r.id) || r), settings: obj.settings == null ? null : { ...obj.settings } },
+      summary: { tx: all.length, skipped: 0, remapped, future, due: due.added.length, today,
+        cats: cats.filter((c) => !c.system).length, rec: rec.length, from, to, balance, exportedAt: obj.exportedAt || null }
     };
+  };
+
+  // Check the exact source, but never export the projected restore or change a row.
+  S.checkedBackup = (data = S.exportData()) => {
+    const result = S.validateImport(data);
+    if (!result.ok) throw new Error('Backup stopped. ' + result.error + ' Keep your existing copies.');
+    return data;
   };
 
   S.snapshot = async (kind) => {
     const now = Date.now();
-    const snap = { id: (kind === 'daily' ? 'd_' + U.today() : 'p_' + now), kind: kind, createdAt: now, count: S.tx.length, balance: S.balance(), data: S.exportData() };
+    const snap = { id: (kind === 'daily' ? 'd_' + U.today() : 'p_' + now), kind: kind, createdAt: now, count: S.tx.length, balance: S.balance(), data: S.checkedBackup() };
     await D.write([{ store: 'snapshots', put: snap }]);
     return snap;
   };
@@ -637,13 +710,21 @@
       JSON.stringify(Object.assign({}, DEFAULT_SETTINGS, settings)) === JSON.stringify(S.settings());
   };
 
-  S.replaceAll = async (data, sourceId) => {
-    if (!MT.cloud?.protectRestore) throw new Error('Reopen the updated app before restoring.');
+  S.restoreChecks = true;
+  S.replaceAll = async (input, sourceId, review) => {
+    if (!MT.cloud?.protectRestore || !MT.sheets?.restoreChecks) throw new Error('Reopen the updated app before restoring.');
     return MT.cloud.protectRestore(sourceId, async (recovery) => {
+      // Recheck inside the lock, including direct replacement imports.
+      const checked = S.validateImport(input);
+      if (!checked.ok) throw new Error(checked.error);
+      if (review && (review.day !== checked.summary.today || review.rev !== S.rev ||
+          review.settings !== JSON.stringify(S.settings()) || review.data !== JSON.stringify(checked.data)))
+        throw new Error('Data or date changed. Open the backup again to review it.');
+      const data = checked.data;
       // Snapshot, hold and replacement commit together, even for an empty ledger.
       const now = Date.now();
       const snap = { id: 'p_' + now + '_' + recovery.epoch, kind: 'restore', createdAt: now,
-        count: S.tx.length, balance: S.balance(), data: S.exportData() };
+        count: S.tx.length, balance: S.balance(), data: S.checkedBackup() };
       const ops = [
         { store: 'snapshots', put: snap },
         { store: 'meta', put: { key: 'recovery', value: recovery } },
@@ -667,11 +748,7 @@
       S.rec = data.recurring.slice();
       S.sortTx();
       if (settings) S.meta.settings = settings;
-      try {
-        await S.runRecurring();
-      } catch (e) {
-        MT.ui.toast('Data replaced. Check recurring entries before resuming backup.', { kind: 'error', duration: 8000 });
-      }
+      // Catch-up entries and advanced rules already committed with the replacement.
       S.emit();
     });
   };

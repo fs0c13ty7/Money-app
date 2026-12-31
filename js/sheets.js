@@ -869,28 +869,59 @@
 
   /* ================= RESTORE PREVIEW ================= */
   M.recoveryReview = true;
+  M.restoreChecks = true;
+  if (!S.restoreChecks) {
+    S.replaceAll = async () => { throw new Error('Update incomplete. Reopen Tally before restoring.'); };
+  }
+  let review = null;
+  const clearReview = () => {
+    review = null;
+    UI._restore = null;
+    UI._restoreSource = null;
+  };
   M.restorePreview = (v, source, sourceId) => {
+    if (!S.restoreChecks) throw new Error('Update incomplete. Reopen Tally before restoring.');
+    if (!v.ok) throw new Error(v.error);
     const s = v.summary;
+    const pending = MT.cloud.enabled() && (MT.cloud.pending?.() ?? S.meta.cloud.dirty);
+    const when = (date) => U.fmtShortDate(date) + ' ' + date.slice(0, 4);
+    const current = { day: s.today, rev: S.rev, settings: JSON.stringify(S.settings()), data: JSON.stringify(v.data) };
     UI.openSheet({
       label: 'Restore preview',
+      onClose: () => { if (review === current) clearReview(); },
       render: () =>
-        `<div class="form"><h2 class="sheet-title">Restore this backup?</h2><p class="sheet-text">${esc(source)}</p><div class="kv"><span>Transactions</span><b>${s.tx}</b><span>Covering</span><b>${s.from ? U.fmtShortDate(s.from) + ' ' + s.from.slice(0, 4) + ' – ' + U.fmtShortDate(s.to) + ' ' + s.to.slice(0, 4) : '—'}</b><span>Balance</span><b>${U.fmt(s.balance)}</b><span>Categories</span><b>${s.cats}</b><span>Recurring</span><b>${s.rec}</b></div>${s.skipped ? `<p class="note-box warn">${s.skipped} damaged entr${s.skipped === 1 ? 'y' : 'ies'} will be skipped.</p>` : ''}<p class="note-box">${MT.cloud.enabled() && (MT.cloud.pending?.() ?? S.meta.cloud.dirty) ? 'Some changes may still be waiting for Drive. Save a manual backup before replacing data. ' : ''}This replaces what’s in the app now (${S.tx.length} transactions, balance ${U.fmt(S.balance())}). A snapshot of your current data is saved first, so you can switch back from Backup. Drive will stay paused or off until you review the result and choose to back up again. Due recurring entries may be added.</p><div class="btn-row"><button type="button" class="btn" data-act="sheet-close">Cancel</button><button type="button" class="btn btn-danger" data-act="restore-go">Replace data</button></div></div>`
+        `<div class="form"><h2 class="sheet-title">Restore this backup?</h2><p class="sheet-text">${esc(source)}</p>
+          <div class="kv"><span>Transactions after restore</span><b>${s.tx}</b>
+          <span>Covering</span><b>${s.from ? when(s.from) + ' – ' + when(s.to) : '—'}</b>
+          <span>Balance today</span><b>${U.fmt(s.balance)}</b>
+          <span>Categories</span><b>${s.cats}</b><span>Recurring</span><b>${s.rec}</b></div>` +
+        (s.due ? `<p class="note-box">Includes ${s.due} due recurring ${s.due === 1 ? 'entry' : 'entries'} that Tally will add.</p>` : '') +
+        (s.future ? `<p class="note-box">Future entries (${s.future}) are included in the count and excluded from today’s balance.</p>` : '') +
+        (s.remapped ? `<p class="note-box warn">Missing categories. Tally will move ${s.remapped} ${s.remapped === 1 ? 'item' : 'items'} to Other Expense or Other Income.</p>` : '') +
+        (!v.data.settings ? '<p class="note-box">This backup has no settings. Your current settings will stay in use.</p>' : '') +
+        (!s.tx ? '<p class="note-box warn">This backup contains no transactions.</p>' : '') +
+        `<p class="note-box">${pending ? 'Some changes may still be waiting for Drive. Save a manual backup before replacing data. ' : ''}This replaces what’s in the app now (${S.tx.length} ${S.tx.length === 1 ? 'transaction' : 'transactions'}, balance ${U.fmt(S.balance())}). A snapshot of your current data is saved first, so you can switch back from Backup. Drive will stay paused or off until you review the result and choose to back up again.</p>
+         <div class="btn-row"><button type="button" class="btn" data-act="sheet-close">Cancel</button><button type="button" class="btn btn-danger" data-act="restore-go">Replace data</button></div></div>`
     });
+    review = current;
     UI._restore = v;
     UI._restoreSource = sourceId || null;
   };
   A['restore-go'] = async (el) => {
     const v = UI._restore;
-    if (!v) return;
+    if (!v || !review || el.disabled) return;
     el.disabled = true;
+    let committed = false;
     try {
-      await S.replaceAll(v.data, UI._restoreSource);
-      UI._restore = null;
-      UI._restoreSource = null;
+      await S.replaceAll(v.data, UI._restoreSource, review);
+      committed = true;
+      clearReview();
       UI.applyTheme(S.settings().theme);
       await UI.closeSheet();
-      UI.toast('Restored ' + v.summary.tx + ' transactions. Drive backup is ' + (MT.cloud.enabled() ? 'paused.' : 'off.'));
+      UI.toast('Restored ' + S.tx.length + (S.tx.length === 1 ? ' transaction.' : ' transactions.') +
+        ' Drive backup is ' + (MT.cloud.enabled() ? 'paused.' : 'off.'));
     } catch (e) {
+      if (committed) return UI.error(new Error('Data restored. Reopen Tally to refresh the screen before continuing.'));
       el.disabled = false;
       UI.error(e);
     }

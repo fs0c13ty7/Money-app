@@ -67,21 +67,21 @@
     });
     const newCats = {};
     const tx = [];
-    let skipped = 0;
+    const ids = new Set();
     let excluded = 0;
     let otherCurrency = 0;
     const now = Date.now();
-    rows.slice(1).forEach((r, n) => {
-      if (r.length === 1 && !r[0].trim()) return;
+    for (const [n, r] of rows.slice(1).entries()) {
+      if (r.length === 1 && !r[0].trim()) continue;
+      const reject = (reason) => ({ ok: false, error: 'CSV row ' + (n + 2) + ': ' + reason + ' Nothing imported.' });
       const raw = String(r[iAmt] || '').trim();
       const neg = raw.charAt(0) === '-';
       const pence = U.parseMoney(raw.replace(/^[-+]/, ''));
       const dm = String(r[iDate] || '').trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-      if (!pence || !dm || Number(dm[2]) > 12 || Number(dm[1]) > 31) {
-        skipped++;
-        return;
-      }
+      if (!Number.isSafeInteger(pence) || pence <= 0 || pence > 100000000000) return reject('Check the amount.');
+      if (!dm) return reject('Check the date (DD/MM/YYYY).');
       const date = dm[3] + '-' + dm[2].padStart(2, '0') + '-' + dm[1].padStart(2, '0');
+      if (!S.validDate(date)) return reject('Check the calendar date.');
       const type = neg ? 'expense' : 'income';
       const cname = String(r[iCat] || '').trim() || (neg ? 'Other Expense' : 'Other Income');
       const key = type + '|' + cname.toLowerCase();
@@ -94,10 +94,12 @@
       if (ex) excluded++;
       const text = String(iNote >= 0 ? r[iNote] || '' : '').trim();
       const id = 'ml_' + (iId >= 0 && String(r[iId] || '').trim() ? String(r[iId]).trim() : 'row' + n);
+      if (ids.has(id)) return reject('Duplicate transaction ID.');
+      ids.add(id);
       const t = { id: id, type: type, amount: pence, categoryId: cat.id, name: text.slice(0, 80), note: text.length > 80 ? text : '', date: date, recurringId: null, source: 'moneylover', createdAt: now - n, updatedAt: now };
       if (ex) t.excluded = true;
       tx.push(t);
-    });
+    }
     if (!tx.length) return { ok: false, error: 'No transactions could be read from that file.' };
     const dates = tx.map((t) => t.date).sort();
     return {
@@ -109,7 +111,7 @@
         from: dates[0],
         to: dates[dates.length - 1],
         balance: tx.reduce((a, t) => a + (t.type === 'income' ? t.amount : -t.amount), 0),
-        skipped: skipped,
+        skipped: 0,
         excluded: excluded,
         otherCurrency: otherCurrency
       }
@@ -119,13 +121,19 @@
   /* mode 'replace': the import becomes your full history (a snapshot of the current data is kept first)
      mode 'add': imported entries are added; anything already imported before is skipped */
   I.apply = async (res, mode) => {
+    if (res.ok === false) throw new Error(res.error);
+    const incoming = S.validateImport({ app: 'money-tracker', format: 1, tx: res.tx,
+      categories: S.cats.concat(res.newCats), recurring: [] });
+    if (!incoming.ok) throw new Error(incoming.error);
     if (mode === 'replace') {
-      await S.replaceAll({ tx: res.tx, categories: S.cats.concat(res.newCats.filter((c) => !S.cats.find((x) => x.id === c.id))), recurring: S.rec.slice(), settings: null });
+      await S.replaceAll({ app: 'money-tracker', format: 1, tx: res.tx, categories: S.cats.concat(res.newCats.filter((c) => !S.cats.find((x) => x.id === c.id))), recurring: S.rec.slice(), settings: null });
       return res.tx.length;
     }
     const have = new Set(S.tx.map((t) => t.id));
     const fresh = res.tx.filter((t) => !have.has(t.id));
-    await S.addBatch(res.newCats.filter((c) => !S.cats.find((x) => x.id === c.id)), fresh);
+    const combined = S.validateImport({ ...S.exportData(), categories: S.cats.concat(res.newCats), tx: S.tx.concat(fresh) });
+    if (!combined.ok) throw new Error(combined.error);
+    await S.addBatch(res.newCats, fresh);
     return fresh.length;
   };
 })();
