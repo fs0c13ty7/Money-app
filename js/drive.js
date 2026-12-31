@@ -407,7 +407,7 @@
   };
   A['drive-off-keep-local'] = async () => {
     if (!C.held() || !await UI.confirm({ title: 'Keep Drive backup off?', body: 'Existing copies stay in Drive. You will need to set up backup again.', ok: 'Turn off' })) return;
-    await C.disable();
+    try { await C.disable(); } catch (e) { return UI.error(e); }
     UI.refresh();
   };
   A['drive-setup'] = () => M.driveSetup();
@@ -421,6 +421,7 @@
     try {
       const r = await C.backupNow(false);
       if (r === 'ok' || r === 'clean') UI.toast('Backed up to Google Drive');
+      else if (r === 'pending') UI.toast('Newer changes are waiting for backup.');
       else if (r === 'paused') UI.toast('Paused: this phone has much less data than Drive. See Backup', { kind: 'error' });
       else if (r && r !== 'busy') UI.toast(C.errorText(r), { kind: 'error', duration: 5000 });
     } catch (e) {
@@ -442,6 +443,7 @@
     try {
       const r = await C.backupNow(true);
       if (r === 'ok') UI.toast('Backed up to Google Drive');
+      else if (r === 'pending') UI.toast('Newer changes are waiting for backup.');
     } catch (e) {
       UI.toast(signInError(e), { kind: 'error' });
     }
@@ -454,7 +456,7 @@
     });
   };
   A['drive-off-keep'] = async () => {
-    await C.disable();
+    try { await C.disable(); } catch (e) { return UI.error(e); }
     await UI.closeSheet();
     UI.toast('Drive backup is off');
     UI.refresh();
@@ -463,7 +465,7 @@
     try {
       await C.signIn();
       const n = await C.deleteAll();
-      await C.disable();
+      if (C.enabled()) await C.disable(); // Earlier cloud modules turn off separately.
       await UI.closeSheet();
       UI.toast('Drive backup is off. Deleted ' + n + ' backup' + (n === 1 ? '' : 's') + ' from Drive');
       UI.refresh();

@@ -41,12 +41,20 @@
     if (!navigator.locks?.request) throw new Error('Use an updated browser with Web Locks for safe Drive backup and restore.');
     return navigator.locks.request(lockName, { ifAvailable: immediate }, async (lock) => {
       if (!lock) throw new Error('Backup or restore in progress. Wait for it to finish and try again.');
-      const saved = (await MT.db.all('meta')).find((m) => m.key === 'recovery')?.value;
-      if (saved?.epoch !== S.meta.recovery?.epoch || saved?.held !== S.meta.recovery?.held) {
+      const meta = await MT.db.all('meta');
+      const value = (key) => meta.find((m) => m.key === key)?.value;
+      const saved = value('recovery');
+      const cloud = value('cloud');
+      if (saved?.epoch !== S.meta.recovery?.epoch || saved?.held !== S.meta.recovery?.held ||
+          ['clientId', 'salt', 'iter', 'since', 'enabled', 'resumed'].some((k) => cloud?.[k] !== cfg()?.[k])) {
         stale = true;
         UI.refreshCloud();
         throw new Error('Data changed in another window. Reopen Tally.');
       }
+      // Another window may already have completed a backup, or saved more
+      // entries. Refresh the status under the lock before deciding what to do.
+      S.meta.cloud = cloud;
+      S.meta.ledgerRev = value('ledgerRev') ?? 0;
       return fn();
     });
   };
@@ -86,12 +94,15 @@
       }, true);
     } finally {
       restoring = false;
-      if (!blocked() && C.enabled() && cfg().dirty) schedule();
+      if (!blocked() && C.enabled() && C.pending()) schedule();
       UI.refreshCloud();
     }
   };
 
   const cfg = () => S.meta.cloud || null;
+  // Old installations start at revision zero. Honour an outstanding 1.11.1
+  // marker and explicit requests, even when no new entry has been made.
+  C.pending = () => !!cfg()?.dirty || (S.meta.ledgerRev ?? 0) > (cfg()?.uploadedRev ?? 0);
   // While held, retain the review controls and key without active uploads.
   C.enabled = () => !!(cfg()?.clientId && cfg().salt &&
     (C.held() ? S.meta.recovery.configured : (S.meta.recovery?.active ? cfg().resumed : cfg().enabled)));
@@ -131,7 +142,7 @@
     return b64(await crypto.subtle.digest('SHA-256', bytes));
   };
   C.checkResumedLedger = async () => {
-    if (!S.meta.recovery?.active || C.held() || !cfg()?.resumed || cfg().dirty) return;
+    if (!S.meta.recovery?.active || C.held() || !cfg()?.resumed || C.pending()) return;
     try {
       if (cfg().stamp === await ledgerStamp(S.exportData())) return;
       const recovery = { held: true, configured: true, epoch: U.uid('review') };
@@ -403,7 +414,7 @@
     if (C.status.uploading) return { kind: 'uploading' };
     if (c.paused) return { kind: 'paused', size: c.paused };
     if (c.error && c.error !== 'signin' && c.error !== 'offline') return { kind: 'error', error: c.error };
-    if (c.dirty) {
+    if (C.pending()) {
       if (!navigator.onLine || c.error === 'offline') return { kind: 'offline' };
       if (!tokenValid()) return { kind: 'signin' };
       return { kind: 'pending' };
@@ -423,17 +434,12 @@
     clearTimeout(timer);
     timer = setTimeout(() => C.flush().catch(() => {}), ms == null ? DEBOUNCE : ms);
   };
-  /* something changed: mark it and upload shortly */
-  C.changed = async () => {
-    if (blocked()) return;
-    if (!C.enabled()) return;
-    try {
-      await saveCfg({ dirty: Date.now() });
-    } catch (e) {}
-    schedule();
+  /* The database committed the pending revision with the change. */
+  C.changed = () => {
+    if (!blocked() && C.enabled() && C.pending()) schedule();
   };
   /* upload now if we can. force=true: you confirmed a much smaller backup should replace the one in Drive */
-  C.flush = async (force) => {
+  C.flush = async (force, manual = false) => {
     if (blocked()) return 'recovery';
     if (!C.enabled()) return 'off';
     if (!navigator.locks?.request) return 'locks';
@@ -441,11 +447,16 @@
       again = true;
       return 'busy';
     }
-    return exclusive(() => blocked() ? 'recovery' : flushLocked(force));
+    return exclusive(() => blocked() ? 'recovery' : flushLocked(force, manual));
   };
-  const flushLocked = async (force) => {
+  const flushLocked = async (force, manual) => {
     if (!C.enabled()) return 'off';
-    if (!cfg().dirty && !force) return 'clean';
+    if (manual && force) await saveCfg({ allowShrink: true, paused: 0 });
+    if (manual && !C.pending()) await saveCfg({ dirty: Date.now() });
+    if (!C.pending() && !force) {
+      UI.refreshCloud();
+      return 'clean';
+    }
     if (!navigator.onLine) {
       await saveCfg({ error: 'offline' });
       UI.refreshCloud();
@@ -465,9 +476,8 @@
     busy = true;
     C.status.uploading = true;
     UI.refreshCloud();
-    const startedDirty = cfg().dirty;
     try {
-      const data = S.exportData();
+      const { data, revision } = await S.readBackup();
       const [stamp, body] = await Promise.all([
         cfg().resumed ? ledgerStamp(data) : null,
         C.encrypt(data, k, cfg().salt, cfg().iter)
@@ -485,12 +495,15 @@
       const existing = files.find((f) => f.name === name && (!active || active.name !== name || f.id === active.id));
       if (active?.name === name && !existing) throw new Error('Recovery backup unavailable. Check Drive before continuing.');
       await put(name, body, existing);
-      const stillDirty = cfg().dirty !== startedDirty; /* changed again while uploading */
-      await saveCfg({ stamp, lastUpload: Date.now(), lastSize: body.length, dirty: stillDirty ? cfg().dirty : 0, error: null, paused: 0, allowShrink: false });
+      await saveCfg({ stamp, lastUpload: Date.now(), lastSize: body.length, uploadedRev: revision,
+        dirty: 0, error: null, paused: 0, allowShrink: false });
       try {
         await prune(listCache ? listCache.files : files);
       } catch (e) {}
-      if (stillDirty) again = true;
+      if (C.pending()) {
+        again = true;
+        return 'pending';
+      }
       return 'ok';
     } catch (e) {
       const m = e.message || 'error';
@@ -520,9 +533,7 @@
         throw e;
       }
     }
-    if (force) await saveCfg({ allowShrink: true, paused: 0 });
-    if (!cfg().dirty) await saveCfg({ dirty: Date.now() });
-    return C.flush(!!force);
+    return C.flush(!!force, true);
   };
 
   /* ---------- turning it on and off ---------- */
@@ -556,10 +567,9 @@
     const before = fingerprint();
     // Reject a stale window before creating a remote copy. Recheck under
     // the acknowledgement transaction as there may be edits during upload.
-    const groups = await Promise.all(['tx', 'categories', 'recurring', 'meta'].map((name) => MT.db.all(name)));
-    if (!S.matchesLedger(groups, groups[3].find((m) => m.key === 'settings')?.value))
+    const { data, revision } = await S.readBackup();
+    if (!S.matchesLedger([data.tx, data.categories, data.recurring], data.settings))
       throw new Error('Data changed during review. Reopen Tally before resuming.');
-    const data = S.exportData();
     const stamp = await ledgerStamp(data);
     const body = await C.encrypt(data, k, conf.salt, conf.iter);
     const name = PREFIX + U.today() + '.enc';
@@ -570,7 +580,7 @@
     const next = { held: false, epoch: U.uid('resume'), active: { name, id: created.id } };
     // 1.11.0 chooses by filename alone. Never arm its uploader again here.
     const cloud = Object.assign({}, conf, { enabled: false, resumed: true, stamp, lastUpload: Date.now(), lastSize: body.length,
-      dirty: 0, error: null, paused: 0, allowShrink: false });
+      uploadedRev: revision, dirty: 0, error: null, paused: 0, allowShrink: false });
     const ops = [{ store: 'meta', put: { key: 'cloud', value: cloud } },
       { store: 'meta', put: { key: 'recovery', value: next } }];
     if (setup) ops.push({ store: 'meta', put: { key: 'cloudKey', value: k } });
@@ -591,13 +601,20 @@
     if (C.held() || reviewedEpoch) return C.resume(reviewedEpoch, {
       key: k, config: { clientId: String(clientId).trim(), salt: b64(salt), iter, since: Date.now() }
     });
-    key = k;
-    await S.setMeta('cloudKey', k);
-    await saveCfg({ enabled: true, clientId: String(clientId).trim(), salt: b64(salt), iter: iter, dirty: Date.now(), error: null, paused: 0, allowShrink: false, since: Date.now() });
-    schedule(1000);
+    // Do not change the key underneath an upload or let an old request
+    // acknowledge a new setup. The key and configuration commit together.
+    return exclusive(async () => {
+      if (blocked()) throw new Error('Reopen Tally before setting up Drive backup.');
+      const cloud = Object.assign({}, cfg(), { enabled: true, clientId: String(clientId).trim(),
+        salt: b64(salt), iter, dirty: Date.now(), error: null, paused: 0, allowShrink: false, since: Date.now() });
+      await MT.db.write([{ store: 'meta', put: { key: 'cloudKey', value: k } },
+        { store: 'meta', put: { key: 'cloud', value: cloud } }]);
+      S.meta.cloud = cloud;
+      key = S.meta.cloudKey = k;
+      schedule(1000);
+    }, true);
   };
-  C.disable = async () => {
-    clearTimeout(timer);
+  const disable = async () => {
     const cloud = Object.assign({}, cfg(), { enabled: false, resumed: false, dirty: 0, error: null, paused: 0 });
     const recovery = (C.held() || S.meta.recovery?.active) &&
       { held: true, configured: false, sourceId: S.meta.recovery.sourceId || null, epoch: U.uid('off') };
@@ -605,22 +622,33 @@
       { store: 'meta', put: { key: 'cloud', value: cloud } }];
     if (recovery) ops.push({ store: 'meta', put: { key: 'recovery', value: recovery } });
     await MT.db.write(ops);
+    clearTimeout(timer);
     if (recovery) S.meta.recovery = recovery;
     S.meta.cloud = cloud;
     key = S.meta.cloudKey = null;
     dropToken();
   };
+  // A browser without Web Locks cannot upload, but can still turn backup off.
+  C.disable = () => navigator.locks?.request ? exclusive(disable, true) : disable();
   /* delete every Tally backup from Drive (only when you ask) */
   C.deleteAll = async () => exclusive(async () => {
     if (blocked()) throw new Error('Drive changes are paused during recovery.');
     const files = await C.list();
     for (const f of files) await http(API + '/' + encodeURIComponent(f.id), { method: 'DELETE' });
     listCache = { at: Date.now(), files: [] };
+    // Keep the existing turn-off action inside the same lock so a queued
+    // upload cannot recreate a file between deletion and switching off.
+    await disable();
     return files.length;
   });
 
   /* ---------- start-up ---------- */
   C.init = () => {
+    if (!MT.db.ledger || !S.readBackup) stale = true;
+    if (!MT.db.ledger) {
+      // An older database module cannot commit the pending revision.
+      MT.db.write = async () => { throw new Error('Update incomplete. Reopen Tally before saving.'); };
+    }
     if (!MT.db.recoveryChecks || !S.matchesLedger || !MT.sheets.recoveryReview || !UI.recoveryReview) {
       S.replaceAll = async () => { throw new Error('Update incomplete. Reopen Tally before restoring.'); };
     }
@@ -636,16 +664,16 @@
       return r;
     };
     window.addEventListener('online', () => {
-      if (C.enabled() && cfg().dirty) schedule(500);
+      if (C.enabled() && C.pending()) schedule(500);
       UI.refreshCloud();
     });
     window.addEventListener('offline', () => UI.refreshCloud());
     document.addEventListener('visibilitychange', () => {
       if (!C.enabled()) return;
-      if (document.visibilityState === 'hidden' && cfg().dirty && tokenValid()) C.flush().catch(() => {});
-      if (document.visibilityState === 'visible' && cfg().dirty) schedule(800);
+      if (document.visibilityState === 'hidden' && C.pending() && tokenValid()) C.flush().catch(() => {});
+      if (document.visibilityState === 'visible') schedule(800);
     });
-    if (C.enabled() && cfg().dirty) schedule(1500);
+    if (C.enabled() && C.pending()) schedule(1500);
     return got;
   };
   C.tokenValid = tokenValid;

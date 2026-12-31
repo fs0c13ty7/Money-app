@@ -57,12 +57,14 @@
     }
   });
 
-  S.sortTx = () =>
-    S.tx.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.createdAt || 0) - (a.createdAt || 0)));
+  const sortTx = (rows) =>
+    rows.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.createdAt || 0) - (a.createdAt || 0)));
+  S.sortTx = () => sortTx(S.tx);
 
   S.load = async () => {
     await D.init();
-    const res = await Promise.all(['tx', 'categories', 'recurring', 'meta'].map((s) => D.all(s)));
+    const res = D.ledger ? await D.ledger() :
+      await Promise.all(['tx', 'categories', 'recurring', 'meta'].map((s) => D.all(s)));
     S.tx = res[0];
     S.cats = res[1];
     S.rec = res[2];
@@ -554,6 +556,18 @@
     recurring: S.rec,
     settings: S.meta.settings
   });
+
+  // Keep the existing export format. Revision and Drive configuration are
+  // private to IndexedDB and never become part of a backup.
+  S.readBackup = async () => {
+    const [tx, categories, recurring, meta] = await D.ledger();
+    const value = (key) => meta.find((row) => row.key === key)?.value;
+    const settings = Object.assign({}, DEFAULT_SETTINGS, value('settings'));
+    return {
+      revision: value('ledgerRev') ?? 0,
+      data: { ...S.exportData(), tx: sortTx(tx), categories, recurring, settings }
+    };
+  };
 
   S.validateImport = (obj) => {
     if (!obj || obj.app !== 'money-tracker' || !Array.isArray(obj.tx) || !Array.isArray(obj.categories)) {
