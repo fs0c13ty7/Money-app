@@ -140,7 +140,7 @@
   /* ---------- set up ---------- */
   M.driveSetup = (resume) => {
     const epoch = C.held?.() ? S.meta.recovery.epoch : null;
-    const st = { step: resume ? 'connect' : 'id', clientId: (resume && resume.clientId) || (S.meta.cloud && S.meta.cloud.clientId) || '', err: '', busy: false, files: [], replace: false };
+    const st = { step: resume ? 'connect' : 'id', clientId: (resume && resume.clientId) || (S.meta.cloud && S.meta.cloud.clientId) || '', err: '', busy: false, files: [] };
     let entry = null;
     const render = () => {
       let h = `<div class="form drive-form"><h2 class="sheet-title">Back up to Google Drive</h2>`;
@@ -220,7 +220,6 @@
         M.driveRestore({ clientId: st.clientId, files: st.files });
       },
       replace: () => {
-        st.replace = true;
         st.step = 'pass';
         re();
       },
@@ -244,7 +243,7 @@
             return re();
           }
           const result = await C.enable(st.clientId, p1, null, null, epoch);
-          const r = epoch ? result : st.replace ? await C.backupNow(true) : await C.flush();
+          const r = epoch ? result : await C.flush();
           await UI.closeSheet();
           if (r === 'ok' || r === 'clean') UI.toast('Drive backup is on. Backed up just now');
           else UI.toast('Drive backup is on. ' + UI.cloudLine());
@@ -442,14 +441,19 @@
   };
   A['drive-review'] = () => UI.go('backup');
   A['drive-anyway'] = async () => {
-    const ok = await UI.confirm({ title: 'Replace your Drive backup?', body: 'Your newest Drive backup has much more data than this phone. Only do this if you meant to delete lots of entries. Older daily copies stay in Drive for 30 days.', ok: 'Back up anyway', danger: true });
-    if (!ok) return;
     try {
-      const r = await C.backupNow(true);
+      const r = await C.reviewShrink((file, count) => UI.confirm({
+        title: 'Replace your Drive backup?',
+        body: 'Newest Drive backup: ' + esc(fileLabel(file)) + '. Transactions on this phone: ' + count.toLocaleString('en-GB') +
+          '. Continue only if you expected a smaller backup. This approval is for one attempt.',
+        ok: 'Back up anyway', danger: true
+      }));
       if (r === 'ok') UI.toast('Backed up to Google Drive');
       else if (r === 'pending') UI.toast('Newer changes are waiting for backup.');
+      else if (r === 'changed') UI.toast('Entries or Drive changed. Reopen Tally and review again.', { kind: 'error' });
+      else if (r && r !== 'cancelled') UI.toast('Backup not completed. Check Backup & restore before trying again.', { kind: 'error' });
     } catch (e) {
-      UI.toast(signInError(e), { kind: 'error' });
+      UI.error(e);
     }
   };
   A['drive-off'] = () => {

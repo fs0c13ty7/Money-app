@@ -110,7 +110,8 @@
   C.supported = () => !!(window.crypto && crypto.subtle && window.fetch && !MT.PREVIEW);
   const saveCfg = async (patch) => {
     if (restoring || C.held()) throw new Error('Review the restored data before changing Drive backup.');
-    const next = Object.assign({}, cfg() || {}, patch);
+    // Older versions could leave a persistent override after an interrupted request.
+    const next = Object.assign({}, cfg() || {}, patch, { allowShrink: false });
     await S.setMeta('cloud', next);
     return next;
   };
@@ -440,8 +441,10 @@
   C.changed = () => {
     if (!blocked() && C.enabled() && C.pending()) schedule();
   };
-  /* upload now if we can. force=true: you confirmed a much smaller backup should replace the one in Drive */
-  C.flush = async (force, manual = false) => {
+  // Only the local continuation of a confirmed prompt can supply a review.
+  // Never save it, enqueue it for a retry, or accept an old boolean override.
+  C.flush = (_legacyForce, manual = false) => flush(manual);
+  const flush = async (manual, review) => {
     if (blocked()) return 'recovery';
     if (!C.enabled()) return 'off';
     if (!navigator.locks?.request) return 'locks';
@@ -449,13 +452,13 @@
       again = true;
       return 'busy';
     }
-    return exclusive(() => blocked() ? 'recovery' : flushLocked(force, manual));
+    return exclusive(() => blocked() ? 'recovery' : flushLocked(manual, review));
   };
-  const flushLocked = async (force, manual) => {
+  const flushLocked = async (manual, review) => {
     if (!C.enabled()) return 'off';
-    if (manual && force) await saveCfg({ allowShrink: true, paused: 0 });
+    if (review && !cfg().paused) return 'changed';
     if (manual && !C.pending()) await saveCfg({ dirty: Date.now() });
-    if (!C.pending() && !force) {
+    if (!C.pending()) {
       UI.refreshCloud();
       return 'clean';
     }
@@ -484,11 +487,16 @@
         cfg().resumed ? ledgerStamp(data) : null,
         C.encrypt(data, k, cfg().salt, cfg().iter)
       ]);
-      const files = await listFresh();
+      const files = review || manual || cfg().paused || cfg().allowShrink ? await C.list() : await listFresh();
       const name = PREFIX + U.today() + '.enc';
       const newest = files[0];
       /* safety: never quietly replace a backup with one much smaller (a wiped or reset phone, say) */
-      if (!force && !cfg().allowShrink && newest && newest.size > 20000 && body.length < newest.size * 0.5) {
+      if (review) {
+        const current = await S.readBackup();
+        if (blocked() || name !== PREFIX + U.today() + '.enc' ||
+            revision !== current.revision || !matchesScreen(data) || !matchesScreen(current.data) ||
+            review !== sizeReview(files, revision)) return 'changed';
+      } else if (newest && newest.size > 20000 && body.length < newest.size * 0.5) {
         await saveCfg({ paused: newest.size, error: null });
         return 'paused';
       }
@@ -522,8 +530,12 @@
       }
     }
   };
-  /* a tap on "Back up now": sign in if needed (from the tap), then upload */
-  C.backupNow = async (force) => {
+  const matchesScreen = (data) => S.matchesLedger([data.tx, data.categories, data.recurring], data.settings);
+  const sizeReview = (files, revision) => JSON.stringify([U.today(), revision, S.rev, cfg().since, cfg().salt,
+    S.meta.recovery?.epoch, files.map((f) => [f.id, f.name, f.modifiedTime, f.size])]);
+  C.backupNow = () => manualBackup();
+  C.reviewShrink = (confirm) => manualBackup(confirm);
+  const manualBackup = async (confirm) => {
     if (blocked()) return 'recovery';
     if (!C.enabled()) return;
     if (!tokenValid()) {
@@ -535,7 +547,18 @@
         throw e;
       }
     }
-    return C.flush(!!force, true);
+    if (!confirm) return flush(true);
+    // Do not hold the cross-window lock while the user is deciding.
+    const prompt = await exclusive(async () => {
+      if (blocked() || !cfg().paused) return null;
+      const files = await C.list();
+      const { data, revision } = await S.readBackup();
+      if (!files.length || !matchesScreen(data)) return null;
+      return { file: files[0], count: data.tx.length, review: sizeReview(files, revision) };
+    });
+    if (!prompt) return 'changed';
+    if (!await confirm(prompt.file, prompt.count)) return 'cancelled';
+    return flush(true, prompt.review);
   };
 
   /* ---------- turning it on and off ---------- */
