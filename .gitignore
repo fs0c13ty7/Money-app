@@ -1,7 +1,10 @@
-# Never upload your own data: backup files and spreadsheet exports stay off GitHub
-money-tracker-backup-*.json
-money-tracker-*.csv
-*.csv
+# Untracked manual backups and spreadsheet exports, including numbered copies
+[tT][aA][lL][lL][yY]-[bB][aA][cC][kK][uU][pP]-*.[jJ][sS][oO][nN]
+[mM][oO][nN][eE][yY]-[tT][rR][aA][cC][kK][eE][rR]-[bB][aA][cC][kK][uU][pP]-*.[jJ][sS][oO][nN]
+*.[cC][sS][vV]
+
+# Encrypted Tally Drive backups
+[tT][aA][lL][lL][yY]-*.[eE][nN][cC]
 
 # System clutter
 .DS_Store
